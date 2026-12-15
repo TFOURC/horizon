@@ -49,7 +49,11 @@ struct Pieces {
     /// on no frame any more (GPUI Fast copies a view's last frame, never an older one).
     build: u64,
     pieces: HashMap<Key, (Arc<RenderImage>, u64)>,
+    /// Images waiting for a frame that repaints content before they are dropped from the atlas.
     retired: Vec<Arc<RenderImage>>,
+    /// Set while painting a plate or a fillet: GPUI Fast skips paint when it composites a cached
+    /// scroll layer, so on those frames retiring an image would free a tile the layer still draws.
+    painted: bool,
     /// The light appearance: plates are white at [`LIGHT_GLASS`] or [`LIGHT_FLOAT`] over the dawn
     /// sky, which has no blurred copy.
     light: bool,
@@ -79,6 +83,7 @@ thread_local! {
         build: 0,
         pieces: HashMap::new(),
         retired: Vec::new(),
+        painted: false,
         light: false,
         plain: false,
         edge: None,
@@ -284,27 +289,40 @@ fn light_texel(kind: Kind, shape: f32) -> image::Rgba<u8> {
 }
 
 /// The launcher's pages are being built: pieces nothing drew in the last build are freed (call
-/// at the start of the launcher's render).
-pub fn begin_build(window: &mut Window) {
-    let retired = PIECES.with_borrow_mut(|p| {
-        p.build += 1;
-        let (build, generation) = (p.build, p.generation);
-        let stale: Vec<Key> = p
-            .pieces
-            .iter()
-            .filter(|(k, (_, used))| k.5 != generation || *used + 1 < build)
-            .map(|(k, _)| *k)
-            .collect();
-        for k in stale {
-            if let Some((image, _)) = p.pieces.remove(&k) {
-                p.retired.push(image);
-            }
-        }
-        std::mem::take(&mut p.retired)
+/// at the start of the launcher's render). Returns whether the previous frame painted content,
+/// so callers can defer their own atlas free on a frame that only composited a cached layer.
+pub fn begin_build(window: &mut Window) -> bool {
+    let (painted, retired) = PIECES.with_borrow_mut(|p| {
+        let painted = p.painted;
+        (painted, take_retired(p).unwrap_or_default())
     });
     for image in retired {
         let _ = window.drop_image(image);
     }
+    painted
+}
+
+/// Pieces nothing drew in the last build, plus full images retired while painting, but only on a
+/// frame that painted: a scroll-only frame's cached layer can still replay draws that reference
+/// their atlas tiles (#23953).
+fn take_retired(p: &mut Pieces) -> Option<Vec<Arc<RenderImage>>> {
+    if !std::mem::take(&mut p.painted) {
+        return None;
+    }
+    p.build += 1;
+    let (build, generation) = (p.build, p.generation);
+    let stale: Vec<Key> = p
+        .pieces
+        .iter()
+        .filter(|(k, (_, used))| k.5 != generation || *used + 1 < build)
+        .map(|(k, _)| *k)
+        .collect();
+    for k in stale {
+        if let Some((image, _)) = p.pieces.remove(&k) {
+            p.retired.push(image);
+        }
+    }
+    Some(std::mem::take(&mut p.retired))
 }
 
 /// A plate's backdrop with its corners: put it first inside a `relative` element, the content
@@ -368,6 +386,7 @@ pub fn float(radius: f32) -> Div {
 /// once and kept.
 fn image_at(bounds: Bounds<Pixels>, kind: Kind, fillet: f32) -> Option<Arc<RenderImage>> {
     PIECES.with_borrow_mut(|p| {
+        p.painted = true;
         let light = p.flat_light();
         // Solid plates have square inner corners: no glass fillet beside them.
         if p.solid() || p.source().is_none() {
@@ -430,6 +449,9 @@ fn build_dark_full_image(
 }
 
 fn paint(bounds: Bounds<Pixels>, kind: Kind, corners: Corners<Pixels>, window: &mut Window) {
+    // Any plate painting means this frame rebuilt content instead of compositing a cached
+    // scroll layer, so retired images can be freed this frame (#23953).
+    PIECES.with_borrow_mut(|p| p.painted = true);
     // Solid plates need no backdrop (an OLED theme draws none): a plain quad.
     let plain = PIECES.with_borrow(|p| p.solid().then(|| (solid_fill(p, kind), p.edge, p.light)));
     if let Some((colour, edge, light)) = plain {
@@ -692,5 +714,40 @@ mod tests {
         frost_sky(&night, (20., 12.), texels);
         assert_eq!(made.get(), 3, "no painted sky");
         assert!(PIECES.with_borrow(|p| p.solid() && p.sky.is_none()));
+    }
+
+    /// A scroll-only frame must not free atlas images a cached scroll layer can still replay;
+    /// the first frame that paints again does (#23953).
+    #[test]
+    fn retired_images_wait_for_a_painted_frame() {
+        let image = || {
+            Arc::new(RenderImage::new([image::Frame::new(
+                image::RgbaImage::new(2, 2),
+            )]))
+        };
+        let piece = image();
+        let full = image();
+        PIECES.with_borrow_mut(|p| {
+            p.pieces.clear();
+            p.retired.clear();
+            p.painted = false;
+            p.build = 1;
+            let key = (1, 1, 8, 8, Kind::Glass, p.generation, 0);
+            p.pieces.insert(key, (piece.clone(), 0));
+            p.retired.push(full.clone());
+        });
+
+        // Composited frames: nothing retired, the cached layer's tiles stay alive.
+        for _ in 0..2 {
+            assert!(PIECES.with_borrow_mut(|p| take_retired(p).is_none()));
+            assert_eq!(PIECES.with_borrow(|p| p.retired.len()), 1);
+            assert_eq!(PIECES.with_borrow(|p| p.pieces.len()), 1);
+        }
+
+        // The first frame that painted frees both the unused piece and the full image.
+        PIECES.with_borrow_mut(|p| p.painted = true);
+        let retired = PIECES.with_borrow_mut(|p| take_retired(p)).unwrap();
+        assert_eq!(retired.len(), 2);
+        assert!(PIECES.with_borrow(|p| p.pieces.is_empty() && p.retired.is_empty()));
     }
 }
