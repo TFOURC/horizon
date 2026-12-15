@@ -81,6 +81,9 @@ impl Render for Launcher {
             // Let the page shrink inside the padded flex row so long notices can wrap.
             .min_w_0()
             .child(content)
+            // Marks frames that actually paint content (including non-glass themes) so retired
+            // atlas images are only freed after a real paint, not a cached-layer replay (#23953).
+            .child(glass::content_paint_ack())
             .with_animation(
                 ElementId::named_usize("page", self.switches),
                 motion::eased(motion::PAGE),

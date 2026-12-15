@@ -302,6 +302,13 @@ pub fn begin_build(window: &mut Window) -> bool {
     painted
 }
 
+/// Records that this frame painted content rather than only replaying cached layers.
+/// Glass plate painting calls this internally; non-glass render paths can call it from a
+/// paint callback so atlas cleanup is still acknowledged on frames that draw no glass.
+pub fn mark_content_painted() {
+    PIECES.with_borrow_mut(|p| p.painted = true);
+}
+
 /// Pieces nothing drew in the last build, plus full images retired while painting, but only on a
 /// frame that painted: a scroll-only frame's cached layer can still replay draws that reference
 /// their atlas tiles (#23953).
@@ -350,6 +357,16 @@ pub fn backdrop(kind: Kind, radius: f32) -> AnyElement {
     .left_0()
     .size_full()
     .into_any_element()
+}
+
+/// A no-op paint marker: place inside content so a frame that paints that content acknowledges it,
+/// including non-glass themes. Cached scroll-layer replay skips paint, so this stays silent then.
+pub fn content_paint_ack() -> impl IntoElement {
+    canvas(|_, _, _| {}, |_, (), _, _| mark_content_painted())
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
 }
 
 /// A plate's 1 px edge: a theme's own (Hypr Neon's neon), else a faint light line, so a plate
@@ -451,7 +468,7 @@ fn build_dark_full_image(
 fn paint(bounds: Bounds<Pixels>, kind: Kind, corners: Corners<Pixels>, window: &mut Window) {
     // Any plate painting means this frame rebuilt content instead of compositing a cached
     // scroll layer, so retired images can be freed this frame (#23953).
-    PIECES.with_borrow_mut(|p| p.painted = true);
+    mark_content_painted();
     // Solid plates need no backdrop (an OLED theme draws none): a plain quad.
     let plain = PIECES.with_borrow(|p| p.solid().then(|| (solid_fill(p, kind), p.edge, p.light)));
     if let Some((colour, edge, light)) = plain {
