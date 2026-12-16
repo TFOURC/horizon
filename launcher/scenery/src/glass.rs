@@ -51,8 +51,9 @@ struct Pieces {
     pieces: HashMap<Key, (Arc<RenderImage>, u64)>,
     /// Images waiting for a frame that repaints content before they are dropped from the atlas.
     retired: Vec<Arc<RenderImage>>,
-    /// Set while painting a plate or a fillet: GPUI Fast skips paint when it composites a cached
-    /// scroll layer, so on those frames retiring an image would free a tile the layer still draws.
+    /// Set by [`content_paint_ack`] / [`mark_content_painted`] when content actually paints: GPUI
+    /// Fast skips paint when it composites a cached scroll layer, so on those frames retiring an
+    /// image would free a tile the layer still draws.
     painted: bool,
     /// The light appearance: plates are white at [`LIGHT_GLASS`] or [`LIGHT_FLOAT`] over the dawn
     /// sky, which has no blurred copy.
@@ -303,8 +304,8 @@ pub fn begin_build(window: &mut Window) -> bool {
 }
 
 /// Records that this frame painted content rather than only replaying cached layers.
-/// Glass plate painting calls this internally; non-glass render paths can call it from a
-/// paint callback so atlas cleanup is still acknowledged on frames that draw no glass.
+/// Called from [`content_paint_ack`] so atlas cleanup only runs after a frame that actually
+/// painted content (not just static chrome plates or cached scroll-layer replays).
 pub fn mark_content_painted() {
     PIECES.with_borrow_mut(|p| p.painted = true);
 }
