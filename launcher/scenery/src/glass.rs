@@ -403,7 +403,6 @@ pub fn float(radius: f32) -> Div {
 /// once and kept.
 fn image_at(bounds: Bounds<Pixels>, kind: Kind, fillet: f32) -> Option<Arc<RenderImage>> {
     PIECES.with_borrow_mut(|p| {
-        p.painted = true;
         let light = p.flat_light();
         // Solid plates have square inner corners: no glass fillet beside them.
         if p.solid() || p.source().is_none() {
@@ -466,9 +465,6 @@ fn build_dark_full_image(
 }
 
 fn paint(bounds: Bounds<Pixels>, kind: Kind, corners: Corners<Pixels>, window: &mut Window) {
-    // Any plate painting means this frame rebuilt content instead of compositing a cached
-    // scroll layer, so retired images can be freed this frame (#23953).
-    mark_content_painted();
     // Solid plates need no backdrop (an OLED theme draws none): a plain quad.
     let plain = PIECES.with_borrow(|p| p.solid().then(|| (solid_fill(p, kind), p.edge, p.light)));
     if let Some((colour, edge, light)) = plain {
@@ -763,7 +759,47 @@ mod tests {
 
         // The first frame that painted frees both the unused piece and the full image.
         PIECES.with_borrow_mut(|p| p.painted = true);
-        let retired = PIECES.with_borrow_mut(|p| take_retired(p)).unwrap();
+        let retired = PIECES.with_borrow_mut(take_retired).unwrap();
+        assert_eq!(retired.len(), 2);
+        assert!(PIECES.with_borrow(|p| p.pieces.is_empty() && p.retired.is_empty()));
+    }
+
+    /// A plate painting without a content-paint ack must not open the retirement gate.
+    /// Static/non-scrolled plates (sidebar rail, topbar) can paint on cached-content frames.
+    #[test]
+    fn plate_paint_without_ack_does_not_free_retired_images() {
+        let image = || {
+            Arc::new(RenderImage::new([image::Frame::new(
+                image::RgbaImage::new(2, 2),
+            )]))
+        };
+        let piece = image();
+        let full = image();
+        PIECES.with_borrow_mut(|p| {
+            p.pieces.clear();
+            p.retired.clear();
+            p.painted = false;
+            p.build = 1;
+            let key = (1, 1, 8, 8, Kind::Glass, p.generation, 0);
+            p.pieces.insert(key, (piece.clone(), 0));
+            p.retired.push(full.clone());
+        });
+
+        // Plate/backdrop painting computes images but must not acknowledge content paint.
+        let _ = image_at(
+            Bounds::new(gpui::point(px(1.), px(1.)), gpui::size(px(8.), px(8.))),
+            Kind::Glass,
+            0.,
+        );
+
+        assert!(!PIECES.with_borrow(|p| p.painted));
+        assert!(PIECES.with_borrow_mut(|p| take_retired(p).is_none()));
+        assert_eq!(PIECES.with_borrow(|p| p.retired.len()), 1);
+        assert_eq!(PIECES.with_borrow(|p| p.pieces.len()), 1);
+
+        // A real content paint ack still releases retired atlas images.
+        mark_content_painted();
+        let retired = PIECES.with_borrow_mut(take_retired).unwrap();
         assert_eq!(retired.len(), 2);
         assert!(PIECES.with_borrow(|p| p.pieces.is_empty() && p.retired.is_empty()));
     }
